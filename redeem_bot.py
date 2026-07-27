@@ -422,8 +422,12 @@ class App:
         self.stop_flag = threading.Event()
 
         root.title("燕云十六声 · 兑换码批量填写助手")
-        root.geometry("920x720")
-        root.minsize(880, 660)
+        # 内容排下来大约 900 高。给小了的话「开始兑换」按钮和运行日志会被挤出可视区，
+        # 第一次打开的人会以为没有开始按钮。屏幕不够高时自动缩，但不低于能用的下限。
+        sw, sh = screen_size()
+        h = min(940, max(700, sh - 120))
+        root.geometry(f"940x{h}")
+        root.minsize(900, 700)
 
         self._build_ui()
         self._refresh_labels()
