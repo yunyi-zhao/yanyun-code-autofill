@@ -1,0 +1,28 @@
+# PyInstaller
+build/
+dist/
+*.spec
+
+# 运行时生成的本地配置（坐标、延时等因人而异，不应进仓库）
+config.json
+
+# 原始截图：左下角带游戏账号 ID，绝不能提交。
+# 仓库里用的是 docs/ 下已经抹掉 ID 的版本。原图留在本地不动。
+/1.png
+/2.png
+/3.png
+/4.png
+/5.png
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
