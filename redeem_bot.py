@@ -151,6 +151,26 @@ user32.MapVirtualKeyW.restype = wintypes.UINT
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = wintypes.SHORT
 
+# GDI：GetPixel 返回 COLORREF(DWORD)。不声明 restype 的话 ctypes 按 c_int 读，
+# CLR_INVALID(0xFFFFFFFF) 会变成 -1，等值判断永远不成立，然后 -1 & 0xFF = 255 ——
+# 读不到的像素会被当成纯白，状态判断整个失真。HDC 同理要按 64 位句柄声明。
+user32.GetDC.argtypes = [wintypes.HWND]
+user32.GetDC.restype = wintypes.HDC
+user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+user32.ReleaseDC.restype = ctypes.c_int
+gdi32.GetPixel.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.GetPixel.restype = wintypes.COLORREF
+
+# 窗口操作：倒计时结束后把游戏窗口带回前台用
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowW.restype = wintypes.HWND
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+
 # 句柄是 64 位的，不声明 argtypes 的话 ctypes 会按 c_int 传参然后溢出
 kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
 kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
@@ -310,6 +330,32 @@ def key_pressed(vk):
     return bool(user32.GetAsyncKeyState(vk) & 0x8000)
 
 
+def is_admin():
+    """游戏通常以管理员权限运行；我们权限更低时 SendInput 会被 UIPI 静默丢弃
+    （SendInput 照样返回成功，游戏却什么都收不到），所以只能靠事前提醒。"""
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return True   # 查不到就当有，避免误报骚扰
+
+
+SW_RESTORE = 9
+
+
+def bring_game_foreground(title, settle=0.6):
+    """把游戏窗口带回前台。返回 True/False；找不到窗口返回 None。
+    点开始时本程序自己在前台，前台进程有权转让前台，SetForegroundWindow 能成功。"""
+    hwnd = user32.FindWindowW(None, title)
+    if not hwnd:
+        return None
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        time.sleep(0.3)
+    user32.SetForegroundWindow(hwnd)
+    time.sleep(settle)
+    return user32.GetForegroundWindow() == hwnd
+
+
 # --------------------------------------------------------------------------
 # 配置
 # --------------------------------------------------------------------------
@@ -344,6 +390,8 @@ DEFAULT_CONFIG = {
     "backspace_times": 30,              # 失败时输入框留着上一个码，次数要大于码长
 
     "continuous_mode": False,           # 失败时弹窗没关，直接重输下一个，省一次开关
+
+    "game_window_title": "燕云十六声",   # 倒计时结束后按这个标题找游戏窗口并带回前台
 
     "start_countdown": 5,
     "delay_after_entry": 1.2,           # 点开 >> 后等弹窗
@@ -395,12 +443,20 @@ def load_config():
         elif isinstance(default, (int, float)):
             if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
                 cfg[key] = type(default)(val)
+        elif isinstance(default, str):
+            if isinstance(val, str) and val.strip():
+                cfg[key] = val
     return cfg
 
 
 def save_config(cfg):
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    """exe 可能被放在写保护目录（比如 Program Files），失败不能炸，返回 False 让调用方提示。"""
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        return True
+    except OSError:
+        return False
 
 
 class Aborted(Exception):
@@ -432,6 +488,24 @@ class App:
         self._build_ui()
         self._refresh_labels()
         self._poll_hotkey()
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        self.admin = is_admin()
+        if not self.admin:
+            self.log("⚠ 当前不是管理员权限。游戏一般以管理员运行，这种情况下模拟输入会被"
+                     "系统静默拦截——表现为程序在跑、日志在滚，但游戏毫无反应。"
+                     "建议关掉本程序，右键 → 以管理员身份运行。")
+
+    def _on_close(self):
+        """运行中直接关窗口会把工作线程杀在按键按下与抬起之间，Shift/Ctrl 可能卡在
+        系统级按下状态。先叫停线程等它收尾，再兜底把修饰键都抬起来。"""
+        worker_was_alive = self.worker and self.worker.is_alive()
+        if worker_was_alive:
+            self.stop_flag.set()
+            self.worker.join(timeout=2.0)
+            for sc in (SC_LSHIFT, SC_LCTRL):
+                _send(_key_input(sc, True))   # 对未按下的键发抬起是无害的
+        self.root.destroy()
 
     # ---------------- UI ----------------
     def _build_ui(self):
@@ -604,13 +678,24 @@ class App:
             data = self.root.clipboard_get()
         except tk.TclError:
             return
-        self.txt_codes.insert(tk.END, data.strip() + "\n")
+        data = data.strip()
+        if not data:
+            return
+        # 已有内容的最后一行没换行时，直接 insert(END) 会把粘贴的码接在它后面拼成一个
+        cur = self.txt_codes.get("1.0", "end-1c")
+        if cur and not cur.endswith("\n"):
+            self.txt_codes.insert(tk.END, "\n")
+        self.txt_codes.insert(tk.END, data + "\n")
         self._update_count()
+
+    def _save_cfg(self):
+        if not save_config(self.cfg):
+            self.log("⚠ 配置保存失败（程序所在目录不可写？），本次修改只在当前会话生效。")
 
     def reset_points(self):
         for k in self.pt_labels:
             self.cfg[k] = list(DEFAULT_CONFIG[k])
-        save_config(self.cfg)
+        self._save_cfg()
         self._refresh_labels()
         self.log("已恢复默认坐标")
 
@@ -658,8 +743,15 @@ class App:
             if key_pressed(VK_F11):
                 x, y = get_cursor_pos()
                 w, h = screen_size()
+                # 副屏上的点会算出负数或 >1 的比例，下次启动被配置校验静默丢弃，
+                # 表面记上了实际没生效。直接拒绝并说清楚。
+                if not (0 <= x < w and 0 <= y < h):
+                    self.log(f"⚠ ({x}, {y}) 不在主屏幕范围内。游戏窗口必须放在主屏幕上，"
+                             "本次未保存，请把游戏移到主屏幕后重新校准。")
+                    win.destroy()
+                    return
                 self.cfg[key] = [round(x / w, 4), round(y / h, 4)]
-                save_config(self.cfg)
+                self._save_cfg()
                 self._refresh_labels()
                 b = pixel_brightness(x, y)
                 self.log(f"已记录 {what} → ({x}, {y})" + (f"，该点亮度 {b}" if b is not None else ""))
@@ -677,13 +769,15 @@ class App:
         for key, var in self.spins.items():
             try:
                 val = float(var.get())
-                self.cfg[key] = int(val) if isinstance(DEFAULT_CONFIG[key], int) else val
             except ValueError:
-                pass
+                continue
+            if val < 0:       # 负的延时/次数没有意义，保留原值
+                continue
+            self.cfg[key] = int(val) if isinstance(DEFAULT_CONFIG[key], int) else val
         self.cfg["input_method"] = self.var_method.get()
         self.cfg["submit_method"] = self.var_submit.get()
         self.cfg["continuous_mode"] = bool(self.var_continuous.get())
-        save_config(self.cfg)
+        self._save_cfg()
 
     # ---- 悬浮停止条 ----
     # 主窗口不能整个置顶：它 920x720 摆在左上角，正好把主锚点盖住，
@@ -733,7 +827,10 @@ class App:
                     self.ov_status.config(text=text)
                 except tk.TclError:
                     pass
-        self.root.after(0, _apply)
+        try:
+            self.root.after(0, _apply)
+        except (tk.TclError, RuntimeError):   # 主窗口已关
+            pass
 
     def start_all(self):
         self._start(self.get_codes())
@@ -747,7 +844,8 @@ class App:
         if not codes:
             messagebox.showwarning("没有兑换码", "请先在左边填入兑换码，一行一个。")
             return
-        if self.in_settings_page() is None:
+        st = self.in_settings_page()
+        if st is None:
             messagebox.showerror(
                 "读不到屏幕像素",
                 "游戏当前应该是独占全屏，程序无法判断画面在哪一层。\n\n"
@@ -755,6 +853,24 @@ class App:
                 "「挑战锁」的开启按钮，误点会改掉你的账号设置，所以这里直接拒绝运行。\n\n"
                 "请把游戏改成「窗口」或「无边框窗口」模式后重试。")
             return
+        if st is False:
+            # 独占全屏在某些机器上读回来的是全黑而不是「读不到」——全黑会被判成
+            # 「弹窗层」，两道点击校验全过，会直接盲点。要求开始时必须检测到亮色
+            # 设置页，同时把这种情况和「残留弹窗没关」一起挡在门外。
+            messagebox.showerror(
+                "当前不在设置页",
+                "开始前游戏必须停在【设置 → 其他】页面（画面应该是亮色的）。\n\n"
+                "如果上一轮中断后兑换弹窗还开着，请在游戏里手动点「取消」关掉；\n"
+                "如果游戏是独占全屏模式，请改成「窗口」或「无边框窗口」；\n"
+                "如果确实已经停在设置页，说明主锚点位置或阈值不对，"
+                "用「测一下当前状态」检查并重新校准主锚点。")
+            return
+        if not self.admin:
+            if not messagebox.askyesno(
+                    "权限提醒",
+                    "当前不是管理员权限。游戏一般以管理员运行，这种情况下发给游戏的"
+                    "鼠标键盘操作会被系统静默拦截，程序会白跑一圈。\n\n仍要继续吗？"):
+                return
         self._collect_settings()
         self.stop_flag.clear()
         self.btn_start.config(state=tk.DISABLED)
@@ -819,11 +935,15 @@ class App:
     def _type_code(self, code):
         m = self.cfg["input_method"]
         if m == "clipboard":
-            set_clipboard(code)
-            time.sleep(0.15)
-            self._guard()
-            key_combo(SC_LCTRL, SC_V)
-            return
+            # 剪贴板可能被别的程序占用。失败时绝不能照按 Ctrl+V——
+            # 粘进去的会是剪贴板里残留的旧内容。降级走 Unicode 直发。
+            if set_clipboard(code):
+                time.sleep(0.15)
+                self._guard()
+                key_combo(SC_LCTRL, SC_V)
+                return
+            self.log("    剪贴板被占用，本条改用 Unicode 直发")
+            m = "unicode"
         for ch in code:
             self._guard()
             if m == "unicode":
@@ -910,6 +1030,24 @@ class App:
                 self._set_status(f"{i} 秒后开始，请切回游戏")
                 self._sleep(1)
 
+            # 倒计时结束主动把游戏带回前台，用户忘了切也不至于点到别的窗口上
+            self._guard()
+            fg = bring_game_foreground(cfg["game_window_title"])
+            if fg is None:
+                self.log(f"⚠ 没找到标题为「{cfg['game_window_title']}」的窗口，"
+                         "假定你已手动切回游戏。窗口标题不同可改 config.json 的 game_window_title。")
+            elif not fg:
+                self.log("⚠ 尝试切换到游戏窗口未成功，假定你已手动切回游戏。")
+            else:
+                self.log("已切换到游戏窗口。")
+
+            # 此刻游戏应在前台、画面应是亮色设置页。点开始时主窗口可能恰好盖住锚点，
+            # 前置检查读到的是本程序自己的浅色界面——所以这里必须以游戏画面重新验一次，
+            # 不通过就在点出任何一下鼠标之前中止。
+            if self.in_settings_page() is not True:
+                raise UnsafeState("切回游戏后未检测到亮色设置页画面。请确认游戏停在"
+                                  "【设置 → 其他】页面、没有残留弹窗、且不是独占全屏。")
+
             for idx, code in enumerate(codes, 1):
                 self.log(f"[{idx}/{len(codes)}] {code}")
                 self._set_status(f"[{idx}/{len(codes)}]  {code}")
@@ -948,7 +1086,10 @@ class App:
                     self.log("  已使用/无效: " + "  ".join(used))
             except Exception:
                 pass
-            self.root.after(0, self._finish)
+            try:
+                self.root.after(0, self._finish)
+            except (tk.TclError, RuntimeError):   # 主窗口在运行中被关掉
+                pass
 
 
 def main():
