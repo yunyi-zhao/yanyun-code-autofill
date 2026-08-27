@@ -54,11 +54,14 @@
 import ctypes
 import json
 import os
+import re
 import sys
 import threading
 import time
 import tkinter as tk
+import urllib.request
 from ctypes import wintypes
+from datetime import date, datetime, timedelta
 from tkinter import messagebox, scrolledtext, ttk
 
 # --------------------------------------------------------------------------
@@ -330,6 +333,15 @@ def key_pressed(vk):
     return bool(user32.GetAsyncKeyState(vk) & 0x8000)
 
 
+def ui_scale():
+    """DPI 缩放系数。tk 的字体按点数自动跟随 DPI 放大，但我们写死的窗口尺寸、
+    换行宽度这些像素值不会，200% 缩放下内容会溢出窗口，所以都要乘上这个系数。"""
+    try:
+        return max(1.0, user32.GetDpiForSystem() / 96.0)
+    except Exception:
+        return 1.0
+
+
 def is_admin():
     """游戏通常以管理员权限运行；我们权限更低时 SendInput 会被 UIPI 静默丢弃
     （SendInput 照样返回成功，游戏却什么都收不到），所以只能靠事前提醒。"""
@@ -354,6 +366,75 @@ def bring_game_foreground(title, settle=0.6):
     user32.SetForegroundWindow(hwnd)
     time.sleep(settle)
     return user32.GetForegroundWindow() == hwnd
+
+
+# --------------------------------------------------------------------------
+# 从兑换码网站抓取
+# 该站是纯静态页，所有码内嵌在 <script> 里的  const DATA = [...]  数组中，
+# 按日期分组：{ date: "8/27", codes: [...] }，另有一组 { date: "無時限", ... }。
+# 个别条目带「｜备注」后缀，可兑换的值是「｜」之前的部分（页面 JS 里也是这么取的）。
+# --------------------------------------------------------------------------
+FETCH_TIMEOUT = 15
+
+
+def parse_site_html(html):
+    """从页面 HTML 里解出 [(日期标签, [码...]), ...]。解析失败抛 ValueError。"""
+    m = re.search(r"const\s+DATA\s*=\s*\[(.*?)\]\s*;", html, re.S)
+    if not m:
+        raise ValueError("页面里没找到 DATA 数组，网站结构可能变了")
+    body = re.sub(r"//[^\n]*", "", m.group(1))   # 数组里夹着 // 注释行
+    groups = []
+    for gm in re.finditer(r'\{[^{}]*?date\s*:\s*"([^"]*)"[^{}]*?codes\s*:\s*\[([^\]]*)\]', body):
+        label = gm.group(1).strip()
+        codes = [c.split("｜")[0].strip() for c in re.findall(r'"([^"]*)"', gm.group(2))]
+        codes = [c for c in codes if c]
+        if codes:
+            groups.append((label, codes))
+    if not groups:
+        raise ValueError("DATA 数组解析不出任何分组，网站结构可能变了")
+    return groups
+
+
+def fetch_site_codes(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    html = urllib.request.urlopen(req, timeout=FETCH_TIMEOUT).read().decode("utf-8", "replace")
+    return parse_site_html(html)
+
+
+def parse_site_date(label, today=None):
+    """网站的日期是不带年份的 M/D。按今年补全；补出来比今天晚 7 天以上就当成去年的
+    （跨年后旧条目会出现这种情况）。解析不了（如「無時限」）返回 None。"""
+    today = today or date.today()
+    m = re.fullmatch(r"(\d{1,2})\s*/\s*(\d{1,2})", label)
+    if not m:
+        return None
+    mo, d = int(m.group(1)), int(m.group(2))
+    for year in (today.year, today.year - 1):
+        try:
+            dt = date(year, mo, d)
+        except ValueError:      # 比如去年没有 2/29
+            continue
+        if dt <= today + timedelta(days=7):
+            return dt
+    return None
+
+
+def parse_user_date(s, today=None):
+    """用户输入的起始日期，接受 2026-08-27 / 2026/8/27 / 2026.8.27 / 8/27（当年）。"""
+    today = today or date.today()
+    s = s.strip()
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            pass
+    m = re.fullmatch(r"(\d{1,2})[/.](\d{1,2})", s)
+    if m:
+        try:
+            return date(today.year, int(m.group(1)), int(m.group(2)))
+        except ValueError:
+            return None
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -392,6 +473,11 @@ DEFAULT_CONFIG = {
     "continuous_mode": False,           # 失败时弹窗没关，直接重输下一个，省一次开关
 
     "game_window_title": "燕云十六声",   # 倒计时结束后按这个标题找游戏窗口并带回前台
+
+    # 兑换码网站抓取
+    "fetch_url": "https://raellen.github.io/wherewindsmeet-coupon/",
+    "fetch_since": "",                   # 上次用的起始日期（YYYY-MM-DD），空 = 默认今天
+    "fetch_include_noexpiry": False,     # 是否把「無時限」组也抓进来
 
     "start_countdown": 5,
     "delay_after_entry": 1.2,           # 点开 >> 后等弹窗
@@ -477,13 +563,16 @@ class App:
         self.worker = None
         self.stop_flag = threading.Event()
 
-        root.title("燕云十六声 · 兑换码批量填写助手")
-        # 内容排下来大约 900 高。给小了的话「开始兑换」按钮和运行日志会被挤出可视区，
-        # 第一次打开的人会以为没有开始按钮。屏幕不够高时自动缩，但不低于能用的下限。
+        root.title("燕云十六声 · 兑换码批量填写助手 — by 大猪蹄蹄")
+        # 内容排下来大约 900 高（100% 缩放时）。给小了的话「开始兑换」按钮和运行日志
+        # 会被挤出可视区，第一次打开的人会以为没有开始按钮。高 DPI 下字体自动放大，
+        # 窗口和换行宽度也要按同系数放大；屏幕不够高时自动缩，但不低于能用的下限。
+        self.k = k = ui_scale()
         sw, sh = screen_size()
-        h = min(940, max(700, sh - 120))
-        root.geometry(f"940x{h}")
-        root.minsize(900, 700)
+        w = int(940 * k)
+        h = min(int(940 * k), max(int(700 * k), sh - int(120 * k)))
+        root.geometry(f"{w}x{h}")
+        root.minsize(int(900 * k), int(700 * k))
 
         self._build_ui()
         self._refresh_labels()
@@ -518,11 +607,11 @@ class App:
             text="游戏用【窗口 / 无边框】模式，停在【设置 → 其他】页面（看得到「兑换码」那一行），"
                  "点开始后切回游戏。成功会自动关弹窗、失败会自动点「取消」退回，两种都会继续下一个，"
                  "结果直接报在日志里。",
-            foreground="#444", wraplength=880, justify=tk.LEFT,
+            foreground="#444", wraplength=int(880 * self.k), justify=tk.LEFT,
         ).pack(anchor=tk.W)
         ttk.Label(
-            top, text="⏹  任何时候按 F12 立即停止（游戏在前台也有效）；运行时本窗口会置顶，也可以直接点停止按钮。",
-            foreground="#b00", wraplength=880, justify=tk.LEFT,
+            top, text="⏹  任何时候按 F12 立即停止（游戏在前台也有效）；运行时右下角有悬浮停止按钮。",
+            foreground="#b00", wraplength=int(880 * self.k), justify=tk.LEFT,
         ).pack(anchor=tk.W, pady=(2, 0))
 
         body = ttk.Frame(root, padding=(10, 0))
@@ -543,6 +632,19 @@ class App:
         self.lbl_count = ttk.Label(cbtn, text="")
         self.lbl_count.pack(side=tk.RIGHT)
         self.txt_codes.bind("<KeyRelease>", lambda e: self._update_count())
+
+        # 从兑换码网站按日期抓取
+        ffetch = ttk.Frame(left)
+        ffetch.pack(fill=tk.X, pady=(6, 0))
+        ttk.Label(ffetch, text="抓取").pack(side=tk.LEFT)
+        self.var_since = tk.StringVar(value=self.cfg["fetch_since"] or date.today().isoformat())
+        ttk.Entry(ffetch, textvariable=self.var_since, width=11).pack(side=tk.LEFT, padx=(4, 2))
+        ttk.Label(ffetch, text="(含)之后的码").pack(side=tk.LEFT)
+        self.btn_fetch = ttk.Button(ffetch, text="从网站抓取", command=self.fetch_codes)
+        self.btn_fetch.pack(side=tk.RIGHT)
+        self.var_noexpiry = tk.BooleanVar(value=self.cfg["fetch_include_noexpiry"])
+        ttk.Checkbutton(left, text="连「无时限」组一起抓（量大，多为老码）",
+                        variable=self.var_noexpiry).pack(anchor=tk.W, pady=(2, 0))
 
         # 右：设置
         right = ttk.Frame(body)
@@ -623,9 +725,14 @@ class App:
         self.btn_stop.pack(fill=tk.X, pady=(6, 0), ipady=6)
 
         lf = ttk.LabelFrame(root, text="运行日志", padding=6)
-        lf.pack(fill=tk.BOTH, expand=False, padx=10, pady=(0, 10))
+        lf.pack(fill=tk.BOTH, expand=False, padx=10, pady=(0, 4))
         self.txt_log = scrolledtext.ScrolledText(lf, height=9, font=("Consolas", 9), state=tk.DISABLED)
         self.txt_log.pack(fill=tk.BOTH, expand=True)
+
+        foot = ttk.Frame(root, padding=(10, 0))
+        foot.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(foot, text="作者：大猪蹄蹄", foreground="#666").pack(side=tk.LEFT)
+        ttk.Label(foot, text="兑换码数据来自芮璃的收录站", foreground="#999").pack(side=tk.RIGHT)
 
         self._update_count()
 
@@ -687,6 +794,76 @@ class App:
             self.txt_codes.insert(tk.END, "\n")
         self.txt_codes.insert(tk.END, data + "\n")
         self._update_count()
+
+    # ---------------- 网站抓取 ----------------
+    def fetch_codes(self):
+        since = parse_user_date(self.var_since.get())
+        if since is None:
+            messagebox.showwarning("日期格式不对",
+                                   "起始日期请用 2026-08-27 这样的格式（也接受 2026/8/27、8/27）。")
+            return
+        self.var_since.set(since.isoformat())
+        self.cfg["fetch_since"] = since.isoformat()
+        self.cfg["fetch_include_noexpiry"] = bool(self.var_noexpiry.get())
+        self._save_cfg()
+
+        url = self.cfg["fetch_url"]
+        include_noexpiry = bool(self.var_noexpiry.get())
+        self.btn_fetch.config(state=tk.DISABLED, text="抓取中 ...")
+        self.log(f"正在抓取 {since.isoformat()}(含) 之后的兑换码 ...")
+
+        def deliver(picked, group_count, err):
+            try:
+                self.root.after(0, lambda: self._fetch_done(picked, group_count, err))
+            except (tk.TclError, RuntimeError):   # 抓取途中窗口被关了
+                pass
+
+        def work():
+            try:
+                groups = fetch_site_codes(url)
+            except Exception as e:
+                deliver(None, None, f"抓取失败：{type(e).__name__}: {e}")
+                return
+            picked, undated = [], []
+            for label, codes in groups:
+                d = parse_site_date(label)
+                if d is None:
+                    undated.extend(codes)      # 「無時限」以及万一出现的解析不了的标签
+                elif d >= since:
+                    picked.extend(codes)
+            if include_noexpiry:
+                picked = undated + picked
+            deliver(picked, len(groups), None)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _fetch_done(self, picked, group_count, err):
+        try:
+            self.btn_fetch.config(state=tk.NORMAL, text="从网站抓取")
+        except tk.TclError:
+            return
+        if err:
+            self.log(f"⚠ {err}")
+            return
+        existing = set(self.get_codes())
+        new, seen = [], set()
+        for c in picked:
+            c = c.strip().replace(" ", "")
+            if c and c not in existing and c not in seen:   # 站内跨日期偶有重复码
+                seen.add(c)
+                new.append(c)
+        if not new:
+            self.log(f"网站上符合条件的码 {len(picked)} 个，列表里都有了，没有新增。")
+            return
+        cur = self.txt_codes.get("1.0", "end-1c")
+        if cur and not cur.endswith("\n"):
+            self.txt_codes.insert(tk.END, "\n")
+        self.txt_codes.insert(tk.END, "\n".join(new) + "\n")
+        self._update_count()
+        dup = len(picked) - len(new)
+        self.log(f"网站共 {group_count} 组，符合条件 {len(picked)} 个，"
+                 f"新增 {len(new)} 个进列表" + (f"（{dup} 个已存在/重复，跳过）。" if dup else "。"))
+        self.log("确认无误后点「开始兑换」。")
 
     def _save_cfg(self):
         if not save_config(self.cfg):
@@ -795,7 +972,7 @@ class App:
         return sw - w - m, sh - h - m   # 六个点把四角都占了，几乎不可能
 
     def _show_overlay(self):
-        w, h = 300, 104
+        w, h = int(300 * self.k), int(104 * self.k)
         x, y = self._overlay_pos(w, h)
         ov = tk.Toplevel(self.root)
         ov.overrideredirect(True)          # 无标题栏，不抢焦点
